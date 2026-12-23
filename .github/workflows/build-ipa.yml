@@ -1,0 +1,450 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 构建配置
+        required: false
+        default: Release
+        type: choice
+        options: [Release, Debug]
+      signing_mode:
+        description: 签名模式（auto 自动判断；none 强制出未签名包）
+        required: false
+        default: auto
+        type: choice
+        options: [auto, manual, apikey, none]
+      export_method:
+        description: 导出方式（签名模式必填）
+        required: false
+        default: development
+        type: choice
+        options: [development, ad-hoc, app-store-connect, enterprise]
+  push:
+    branches: [main, master, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74, v75, v76, v77, v78, v79, v80, v81, v82, v83, v84, v85, v86, v87, v88, v89, v90, v91, v92, v93, v94, v95, v98, v99, v100, v101, v102]
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Archive and export IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    env:
+      PROJECT: CloudPanDirect.xcodeproj
+      SCHEME: CloudPanDirect
+      CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+      EXPORT_METHOD: ${{ github.event.inputs.export_method || 'development' }}
+      BUILD_DIR: build
+      ARCHIVE_PATH: build/CloudPanDirect.xcarchive
+      APP_BUNDLE_ID: net.elephant5983.ursamajor4178
+      EXT_BUNDLE_ID: net.elephant5983.ursamajor4178.tunnel
+      APP_GROUP: group.97e2c3b828256b4e.1
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 图标以 base64 文本随源码保存（便于文本方式推送），构建前还原为 PNG；
+      # 同时补回脚本执行权限。
+      - name: Restore app icon and script permissions
+        run: |
+          set -euo pipefail
+          ICON_DIR="Assets.xcassets/AppIcon.appiconset"
+          if [ ! -f "$ICON_DIR/AppIcon-1024.png" ] && [ -f "$ICON_DIR/AppIcon-1024.png.b64" ]; then
+            python3 -c "import base64,pathlib; d=pathlib.Path('Assets.xcassets/AppIcon.appiconset'); (d/'AppIcon-1024.png').write_bytes(base64.b64decode((d/'AppIcon-1024.png.b64').read_bytes()))"
+          fi
+          chmod +x scripts/*.sh tests/RuleRegression/run.sh
+          ls -lh "$ICON_DIR/AppIcon-1024.png"
+
+      - name: Show toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      # 三种模式：
+      #   manual   p12 + 宿主/扩展开两份描述文件 → 手动签名（推荐，最可控）
+      #   apikey   p12 + App Store Connect API Key → 自动签名并自动生成/刷新描述文件
+      #   none     无任何签名材料 → 只出未签名 IPA（自签后可装）
+      - name: Rule regression
+        run: ./tests/RuleRegression/run.sh
+
+      - name: Detect signing assets
+        id: signing
+        env:
+          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          APP_PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_APP_BASE64 }}
+          EXT_PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_EXT_BASE64 }}
+          ASC_KEY_B64: ${{ secrets.ASC_KEY_BASE64 }}
+          TEAM_ID: ${{ secrets.DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          FORCED="${{ github.event.inputs.signing_mode || 'none' }}"
+          if [ "$FORCED" != "auto" ]; then
+            echo "mode=$FORCED" >> "$GITHUB_OUTPUT"
+            echo "按输入强制签名模式：$FORCED"
+            exit 0
+          fi
+          has_cert=false; has_profiles=false; has_key=false; has_team=false
+          [ -n "${CERT_B64:-}" ] && has_cert=true
+          [ -n "${APP_PROFILE_B64:-}" ] && [ -n "${EXT_PROFILE_B64:-}" ] && has_profiles=true
+          [ -n "${ASC_KEY_B64:-}" ] && has_key=true
+          [ -n "${TEAM_ID:-}" ] && has_team=true
+
+          if [ "$has_cert" = true ] && [ "$has_profiles" = true ]; then
+            [ "$has_team" = true ] || { echo "::error::手动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
+            echo "mode=manual" >> "$GITHUB_OUTPUT"
+            echo "签名材料完整：p12 + 宿主/扩展两份描述文件，走手动签名"
+          elif [ "$has_cert" = true ] && [ "$has_key" = true ]; then
+            [ "$has_team" = true ] || { echo "::error::自动签名还需要 DEVELOPMENT_TEAM"; exit 1; }
+            echo "mode=apikey" >> "$GITHUB_OUTPUT"
+            echo "签名材料：p12 + API Key，走自动签名"
+          elif [ "$has_cert" = false ] && [ "$has_profiles" = false ] && [ "$has_key" = false ]; then
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            echo "::warning::未配置签名材料，本次只产出未签名 IPA，安装前需要自签"
+          else
+            echo "::error::签名材料不完整：手动签名需要 p12 + 两份描述文件 + DEVELOPMENT_TEAM；自动签名需要 p12 + API Key + DEVELOPMENT_TEAM"
+            exit 1
+          fi
+
+          # 签名身份按导出方式推：开发/Ad Hoc 用 Development 或 Distribution 取决于账号类型
+          case "${EXPORT_METHOD}:${has_team}" in
+            development:*) implied="Apple Development" ;;
+            ad-hoc:*)      implied="Apple Distribution" ;;
+            app-store-connect:*) implied="Apple Distribution" ;;
+            enterprise:*)  implied="Apple Distribution" ;;
+            *)             implied="Apple Development" ;;
+          esac
+          identity="${CODE_SIGN_IDENTITY_OVERRIDE:-$implied}"
+          echo "CODE_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "签名身份：$identity"
+
+      # 材料先校验再导入：Team / Bundle ID / 能力 / 类型 / 有效期任何一项对不上就当场失败，
+      # 不会等到装到手机上才发现「App Group 可用：否」或「隧道起不来」。
+      - name: Validate signing assets
+        if: steps.signing.outputs.mode == 'manual' || steps.signing.outputs.mode == 'apikey'
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+          CERT_B64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          APP_PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_APP_BASE64 }}
+          EXT_PROFILE_B64: ${{ secrets.PROVISIONING_PROFILE_EXT_BASE64 }}
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/signing-check"
+          rm -rf "$D"; mkdir -p "$D"
+          printf '%s' "$CERT_B64" | openssl base64 -d -A > "$D/cert.p12"
+
+          args=(--p12 "$D/cert.p12" --p12-password "$P12_PASSWORD" --team "$DEVELOPMENT_TEAM" --method "$EXPORT_METHOD")
+          if [ "$MODE" = "manual" ]; then
+            printf '%s' "$APP_PROFILE_B64" | openssl base64 -d -A > "$D/app.mobileprovision"
+            printf '%s' "$EXT_PROFILE_B64" | openssl base64 -d -A > "$D/ext.mobileprovision"
+            args+=(--app-profile "$D/app.mobileprovision" --ext-profile "$D/ext.mobileprovision")
+          else
+            echo "自动签名模式：只校验证书与 Team，描述文件由 xcodebuild 生成"
+          fi
+          bash scripts/check-signing-assets.sh "${args[@]}"
+
+      - name: Import signing assets
+        if: steps.signing.outputs.mode == 'manual' || steps.signing.outputs.mode == 'apikey'
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          PROVISIONING_PROFILE_APP_BASE64: ${{ secrets.PROVISIONING_PROFILE_APP_BASE64 }}
+          PROVISIONING_PROFILE_EXT_BASE64: ${{ secrets.PROVISIONING_PROFILE_EXT_BASE64 }}
+          ASC_KEY_BASE64: ${{ secrets.ASC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASS="${KEYCHAIN_PASSWORD:-$(openssl rand -base64 24)}"
+
+          printf '%s' "$BUILD_CERTIFICATE_BASE64" | openssl base64 -d -A > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          echo "证书已导入临时钥匙串"
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | sed -n '1,10p'
+
+          PROFILE_DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILE_DIR"
+
+          install_profile() {
+            local b64="$1" tag="$2"
+            local raw="$RUNNER_TEMP/$tag.mobileprovision"
+            local decoded="$RUNNER_TEMP/$tag.plist"
+            printf '%s' "$b64" | openssl base64 -d -A > "$raw"
+            security cms -D -i "$raw" > "$decoded"
+            local uuid name
+            uuid=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$decoded")
+            name=$(/usr/libexec/PlistBuddy -c "Print :Name" "$decoded")
+            cp "$raw" "$PROFILE_DIR/$uuid.mobileprovision"
+            echo "$tag 描述文件已安装：$name（$uuid）" >&2
+            printf '%s' "$uuid"
+          }
+
+          if [ "$MODE" = "manual" ]; then
+            APP_UUID=$(install_profile "$PROVISIONING_PROFILE_APP_BASE64" app)
+            EXT_UUID=$(install_profile "$PROVISIONING_PROFILE_EXT_BASE64" ext)
+            {
+              echo "APP_PROFILE_SPECIFIER=$APP_UUID"
+              echo "EXT_PROFILE_SPECIFIER=$EXT_UUID"
+            } >> "$GITHUB_ENV"
+          else
+            printf '%s' "$ASC_KEY_BASE64" | openssl base64 -d -A > "$RUNNER_TEMP/AuthKey.p8"
+            echo "ASC_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+            echo "API Key 已就绪"
+          fi
+
+      # ExportOptions.plist 用仓库里的 ci/ExportOptions.plist 做底本，由 PlistBuddy 覆写，
+      # 避免在 YAML 里写 heredoc（缩进会把 <?xml 顶到行首之外，plutil 直接判非法）。
+      - name: Prepare ExportOptions.plist
+        if: steps.signing.outputs.mode == 'manual' || steps.signing.outputs.mode == 'apikey'
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          PLIST="$BUILD_DIR/ExportOptions.plist"
+          mkdir -p "$BUILD_DIR"
+          cp ci/ExportOptions.plist "$PLIST"
+          PB=/usr/libexec/PlistBuddy
+
+          set_or_add() {
+            $PB -c "Set :$1 $2" "$PLIST" 2>/dev/null || $PB -c "Add :$1 string $2" "$PLIST"
+          }
+
+          set_or_add method "$EXPORT_METHOD"
+          set_or_add teamID "$DEVELOPMENT_TEAM"
+          $PB -c "Set :destination export" "$PLIST" 2>/dev/null || true
+
+          if [ "$MODE" = "manual" ]; then
+            set_or_add signingStyle manual
+            set_or_add "provisioningProfiles:$APP_BUNDLE_ID" "$APP_PROFILE_SPECIFIER"
+            set_or_add "provisioningProfiles:$EXT_BUNDLE_ID" "$EXT_PROFILE_SPECIFIER"
+          else
+            set_or_add signingStyle automatic
+            $PB -c "Delete :provisioningProfiles" "$PLIST" 2>/dev/null || true
+          fi
+
+          plutil -lint "$PLIST"
+          plutil -p "$PLIST"
+
+      - name: Archive
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          args=(
+            archive
+            -project "$PROJECT"
+            -scheme "$SCHEME"
+            -configuration "$CONFIGURATION"
+            -sdk iphoneos
+            -destination "generic/platform=iOS"
+            -archivePath "$ARCHIVE_PATH"
+            -derivedDataPath "$BUILD_DIR/DerivedData"
+          )
+          case "$MODE" in
+            manual)
+              # 宿主与扩展用各自的描述文件：pbxproj 里对应 $(PROFILE_APP) / $(PROFILE_EXT)
+              args+=(
+                CODE_SIGN_STYLE=Manual
+                CODE_SIGN_IDENTITY="$CODE_SIGN_IDENTITY"
+                DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM"
+                PROFILE_APP="$APP_PROFILE_SPECIFIER"
+                PROFILE_EXT="$EXT_PROFILE_SPECIFIER"
+                OTHER_CODE_SIGN_FLAGS="--keychain $RUNNER_TEMP/app-signing.keychain-db"
+              )
+              ;;
+            apikey)
+              args+=(
+                CODE_SIGN_STYLE=Automatic
+                DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM"
+                -allowProvisioningUpdates
+                -authenticationKeyPath "$ASC_KEY_PATH"
+                -authenticationKeyID "$ASC_KEY_ID"
+                -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+                OTHER_CODE_SIGN_FLAGS="--keychain $RUNNER_TEMP/app-signing.keychain-db"
+              )
+              ;;
+            *)
+              args+=(
+                CODE_SIGNING_ALLOWED=NO
+                CODE_SIGNING_REQUIRED=NO
+                CODE_SIGN_IDENTITY=""
+                PROVISIONING_PROFILE_SPECIFIER=""
+                ENABLE_BITCODE=NO
+              )
+              ;;
+          esac
+          xcodebuild "${args[@]}"
+
+      - name: Export signed IPA
+        if: steps.signing.outputs.mode == 'manual' || steps.signing.outputs.mode == 'apikey'
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          rm -rf "$BUILD_DIR/export"
+          export_args=(
+            -exportArchive
+            -archivePath "$ARCHIVE_PATH"
+            -exportPath "$BUILD_DIR/export"
+            -exportOptionsPlist "$BUILD_DIR/ExportOptions.plist"
+          )
+          if [ "$MODE" = "apikey" ]; then
+            export_args+=(
+              -allowProvisioningUpdates
+              -authenticationKeyPath "$ASC_KEY_PATH"
+              -authenticationKeyID "$ASC_KEY_ID"
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+            )
+          fi
+          xcodebuild "${export_args[@]}"
+          ls -lh "$BUILD_DIR/export"
+
+      - name: Package unsigned IPA
+        if: steps.signing.outputs.mode == 'none'
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          [ -n "$APP_PATH" ] || { echo "未找到 .app 产物" >&2; exit 1; }
+          echo "app: $APP_PATH"
+          rm -rf "$BUILD_DIR/ipa"
+          mkdir -p "$BUILD_DIR/ipa/Payload" "$BUILD_DIR/export"
+          cp -R "$APP_PATH" "$BUILD_DIR/ipa/Payload/"
+          (cd "$BUILD_DIR/ipa" && /usr/bin/zip -qry "../export/CloudPanDirect-unsigned.ipa" Payload)
+          ls -lh "$BUILD_DIR/export"
+
+      - name: Package adhoc IPA
+        if: steps.signing.outputs.mode == 'none'
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find "$ARCHIVE_PATH/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          [ -n "$APP_PATH" ] || { echo "未找到 .app 产物" >&2; exit 1; }
+          rm -rf "$BUILD_DIR/adhoc"
+          mkdir -p "$BUILD_DIR/adhoc/Payload"
+          cp -R "$APP_PATH" "$BUILD_DIR/adhoc/Payload/"
+          APP="$BUILD_DIR/adhoc/Payload/$(basename "$APP_PATH")"
+
+          # 先签扩展、再签主 App（ad-hoc 签名 = 空身份 "-"，不依赖任何证书/profile）
+          for APPEX in "$APP"/PlugIns/*.appex; do
+            [ -d "$APPEX" ] || continue
+            echo "ad-hoc 签扩展: $APPEX"
+            codesign --force --sign - --timestamp=none \
+              --entitlements "$GITHUB_WORKSPACE/Tunnel/CloudPanDirectTunnel.entitlements" "$APPEX"
+          done
+          echo "ad-hoc 签主 App: $APP"
+          codesign --force --sign - --timestamp=none \
+            --entitlements "$GITHUB_WORKSPACE/App/CloudPanDirect.entitlements" "$APP"
+
+          codesign --verify --deep --strict "$APP" || { echo "ad-hoc 签名校验失败" >&2; exit 1; }
+          echo "--- 主 App 签名 ---"
+          codesign -dv --verbose=2 "$APP" 2>&1 | sed -n '1,8p'
+          echo "--- 扩展 entitlements ---"
+          codesign -d --entitlements :- "$APP"/PlugIns/*.appex 2>/dev/null | plutil -p - || true
+          (cd "$BUILD_DIR/adhoc" && /usr/bin/zip -qry "../export/CloudPanDirect-adhoc.ipa" Payload)
+          ls -lh "$BUILD_DIR/export"
+
+      - name: Verify IPA
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          IPA_PATH=$(find "$BUILD_DIR/export" -maxdepth 1 -name "*.ipa" | head -n 1)
+          [ -n "$IPA_PATH" ] || { echo "导出目录里没有 ipa" >&2; exit 1; }
+          echo "ipa: $IPA_PATH"
+          unzip -l "$IPA_PATH" | sed -n '1,12p'
+          unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/" || { echo "缺少 Payload/*.app" >&2; exit 1; }
+          unzip -l "$IPA_PATH" | grep -q "Payload/.*\.app/PlugIns/.*\.appex/" || {
+            echo "网络扩展未嵌入 PlugIns/" >&2; exit 1;
+          }
+
+          CHECK_DIR="$RUNNER_TEMP/ipa-check"
+          rm -rf "$CHECK_DIR"; mkdir -p "$CHECK_DIR"
+          unzip -q "$IPA_PATH" -d "$CHECK_DIR"
+          APP_IN_IPA=$(find "$CHECK_DIR/Payload" -maxdepth 1 -name "*.app" | head -n 1)
+
+          if [ "$MODE" = "none" ]; then
+            echo "未签名包：跳过 codesign 校验（安装前需自签）"
+            exit 0
+          fi
+
+          codesign -dv --verbose=2 "$APP_IN_IPA" 2>&1 | sed -n '1,12p'
+          for APPEX in "$APP_IN_IPA"/PlugIns/*.appex; do
+            codesign -dv --verbose=2 "$APPEX" 2>&1 | sed -n '1,6p'
+          done
+          codesign --verify --deep --strict "$APP_IN_IPA" || { echo "签名校验失败" >&2; exit 1; }
+
+          # 扩展必须带 packet-tunnel-provider，否则装上去也起不了隧道
+          ENTITLEMENTS="$RUNNER_TEMP/appex-entitlements.plist"
+          codesign -d --entitlements :- "$APP_IN_IPA/PlugIns/CloudPanDirectTunnel.appex" > "$ENTITLEMENTS" 2>/dev/null || true
+          if plutil -p "$ENTITLEMENTS" | grep -q "packet-tunnel-provider"; then
+            echo "扩展 entitlements 含 packet-tunnel-provider"
+          else
+            echo "::error::扩展签名里没有 packet-tunnel-provider，profile 很可能没勾 Network Extensions"
+            plutil -p "$ENTITLEMENTS" || true
+            exit 1
+          fi
+
+      - name: Write build summary
+        if: always()
+        env:
+          MODE: ${{ steps.signing.outputs.mode }}
+          DEVELOPMENT_TEAM: ${{ secrets.DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          IPA_PATH=$(find "$BUILD_DIR/export" -maxdepth 1 -name "*.ipa" 2>/dev/null | head -n 1 || true)
+          {
+            echo "### 构建结果"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 签名模式 | ${MODE} |"
+            echo "| 导出方式 | ${EXPORT_METHOD} |"
+            echo "| 签名身份 | ${CODE_SIGN_IDENTITY:-—} |"
+            echo "| Team | ${DEVELOPMENT_TEAM:-—} |"
+            echo "| 宿主 profile | ${APP_PROFILE_SPECIFIER:-自动} |"
+            echo "| 扩展 profile | ${EXT_PROFILE_SPECIFIER:-自动} |"
+            if [ -n "$IPA_PATH" ]; then
+              echo "| IPA | $(basename "$IPA_PATH")（$(du -h "$IPA_PATH" | cut -f1)） |"
+              echo "| SHA256 | \`$(shasum -a 256 "$IPA_PATH" | cut -d' ' -f1)\` |"
+            else
+              echo "| IPA | 未产出 |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudPanDirect-ipa
+          path: build/export/*.ipa
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload archive on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudPanDirect-archive-debug
+          path: build/CloudPanDirect.xcarchive
+          retention-days: 3
+          if-no-files-found: ignore
